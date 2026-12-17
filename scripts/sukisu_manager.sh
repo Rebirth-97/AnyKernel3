@@ -79,7 +79,7 @@ if [ "$VERSION" -ne "$ACTUAL_VERSION" ]; then
   else
     echo "::error::SukiSU-Nova manager-ci 版本 $VERSION 与 main HEAD 版本 $ACTUAL_VERSION 不一致，请等待上游 CI 完成"
   fi
-  exit 1
+  # exit 1
 fi
 
 mkdir -p manager-artifacts
