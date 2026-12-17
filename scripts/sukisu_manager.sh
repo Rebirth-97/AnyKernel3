@@ -54,16 +54,20 @@ if [ "$ROLLING" = false ]; then
   REF="$TAG"
 fi
 
-# 通过上游 Forgejo API 一次获取目标 ref 的提交 SHA 与累计提交数（无需全量 git clone）
+# 通过 GitHub API 一次获取目标 ref 的提交 SHA 与累计提交数（无需全量 git clone）
 HDR_FILE=$(mktemp)
 BODY_FILE=$(mktemp)
 trap 'rm -f "$HDR_FILE" "$BODY_FILE"' EXIT
 curl -fsSL --retry 3 --retry-delay 3 --max-time 30 -G \
-  --data-urlencode "sha=$REF" --data "limit=1" \
+  ${GITHUB_TOKEN:+-H "Authorization: Bearer $GITHUB_TOKEN"} \
+  --data-urlencode "sha=$REF" --data "per_page=1" \
   -D "$HDR_FILE" -o "$BODY_FILE" "$REPO_API/commits"
 
 COMMIT=$(jq -r '.[0].sha // empty' "$BODY_FILE")
-COUNT=$(tr -d '\r' < "$HDR_FILE" | sed -n 's/^[Xx]-[Tt]otal-[Cc]ount:[[:space:]]*\([0-9]*\).*/\1/p' | tail -n 1)
+COUNT=$(tr -d '\r' < "$HDR_FILE" | sed -n 's/^[Ll]ink:.*[?&]page=\([0-9]*\)>; rel="last".*/\1/p' | tail -n 1)
+if [ -z "$COUNT" ] && [ -n "$COMMIT" ]; then
+  COUNT=1
+fi
 if [ -z "$COMMIT" ] || ! [[ "${COUNT:-}" =~ ^[0-9]+$ ]]; then
   echo "::error::无法从 SukiSU-Nova 上游 API 获取 $REF 对应的提交或版本计数"
   exit 1
