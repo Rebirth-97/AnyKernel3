@@ -113,6 +113,13 @@ import re, sys
 path = sys.argv[1]
 s = open(path, encoding="utf-8", errors="surrogateescape").read()
 
+if (
+    "#ifndef CONFIG_KSU_SUSFS\nstatic int (*cap_capable_fn)" in s
+    or "#ifdef KSU_SELINUX_HIDE_RUNTIME\nstatic int (*cap_capable_fn)" in s
+):
+    print("selinux_hide.c: declarations already guarded, skip")
+    sys.exit(0)
+
 # 三个声明的完整文本（含 6.6 版本分岔的 #if/#else/#endif）
 pat = re.compile(
     r"static int \(\*cap_capable_fn\)[^\n]*\n[^\n]*\n"
@@ -125,15 +132,236 @@ pat = re.compile(
 )
 m = pat.search(s)
 if not m:
-    if "#ifndef CONFIG_KSU_SUSFS\nstatic int (*cap_capable_fn)" in s:
-        print("selinux_hide.c: declarations already guarded, skip")
-        sys.exit(0)
     print("::error::selinux_hide.c: 未找到预期的三处函数指针声明（上游结构可能已变化）", file=sys.stderr)
     sys.exit(1)
 
 s = s[:m.start()] + "#ifndef CONFIG_KSU_SUSFS\n" + m.group(0) + "#endif\n" + s[m.end():]
 open(path, "w", encoding="utf-8", errors="surrogateescape").write(s)
 print("selinux_hide.c: wrapped cap_capable/audit_log/security_validate_transition declarations in #ifndef CONFIG_KSU_SUSFS")
+PYEOF
+}
+
+# ==================== SUSFS v2.4.0 驱动侧符号签名与新接口自动对齐 ====================
+# 解决三大变体与最新 SUSFS v2.4.0 的跨仓库演进差异：
+#   1) SukiSU-Nova GitHub 镜像（4bec532d）的 ksu_su_compat_enabled 仍为 bool，
+#      而 SUSFS v2.4.0 内核补丁以 extern struct static_key_true 引用；
+#   2) SukiSU-Nova GitHub 镜像（runtime/ksud.c）与 BakaSU（runtime/ksud_integration.c）
+#      的 ksu_handle_sys_read 仍为 3 参 int 签名，而 SUSFS v2.4.0 的 fs/read_write.c
+#      以 1 参 void ksu_handle_sys_read(unsigned int fd) 调用（ThinLTO / KCFI 签名失配）；
+#   3) susfs_add_sus_avd_allowed_by_type 第 3 参在 SUSFS v2.4.0 fs/susfs.c 中为 u32 c_type，
+#      部分驱动仍声明为 u16 type，归一化为 u32 避免 ThinLTO 类型告警；
+#   4) 为尚未接线的变体（SukiSU-Nova 镜像 / FinaSU）自动接入 SUSFS v2.4.0 新增的
+#      CMD_SUSFS_SET_SUS_PATH_UID_FILTER (0x55554) 与 susfs_parse_sus_path_app_strings()。
+sync_ksu_driver_with_susfs_2_4() {
+  local KSU_KERNEL="$KERNEL_ROOT/KernelSU/kernel"
+  [ -d "$KSU_KERNEL" ] || return 0
+
+  python3 - "$KSU_KERNEL" "$KERNEL_ROOT/common" "$SUSFS_PATCH" <<'PYEOF'
+import re
+import sys
+from pathlib import Path
+
+ksu_kernel = Path(sys.argv[1])
+common_dir = Path(sys.argv[2])
+patch_file = common_dir / sys.argv[3]
+
+patch_text = patch_file.read_text(encoding="utf-8", errors="surrogateescape") if patch_file.is_file() else ""
+susfs_c_file = common_dir / "fs" / "susfs.c"
+susfs_h_file = common_dir / "include" / "linux" / "susfs.h"
+susfs_def_file = common_dir / "include" / "linux" / "susfs_def.h"
+
+susfs_c = susfs_c_file.read_text(encoding="utf-8", errors="surrogateescape") if susfs_c_file.is_file() else ""
+susfs_h = susfs_h_file.read_text(encoding="utf-8", errors="surrogateescape") if susfs_h_file.is_file() else ""
+susfs_def = susfs_def_file.read_text(encoding="utf-8", errors="surrogateescape") if susfs_def_file.is_file() else ""
+
+# 1) ksu_su_compat_enabled: bool -> DEFINE_STATIC_KEY_TRUE (SUSFS v2.4.0+)
+if "extern struct static_key_true ksu_su_compat_enabled;" in patch_text:
+    sucompat_c = ksu_kernel / "feature" / "sucompat.c"
+    sucompat_h = ksu_kernel / "feature" / "sucompat.h"
+    if sucompat_c.is_file():
+        sc = sucompat_c.read_text(encoding="utf-8", errors="surrogateescape")
+        if "DEFINE_STATIC_KEY_TRUE(ksu_su_compat_enabled)" not in sc and "bool ksu_su_compat_enabled" in sc:
+            sc = re.sub(
+                r"^bool ksu_su_compat_enabled(?:\s+__read_mostly)?\s*=\s*true;",
+                "#ifdef CONFIG_KSU_SUSFS\n"
+                "#include <linux/jump_label.h>\n"
+                "DEFINE_STATIC_KEY_TRUE(ksu_su_compat_enabled);\n"
+                "#else\n"
+                "bool ksu_su_compat_enabled __read_mostly = true;\n"
+                "#endif",
+                sc,
+                count=1,
+                flags=re.M,
+            )
+            sc = sc.replace(
+                "    *value = ksu_su_compat_enabled ? 1 : 0;",
+                "#ifdef CONFIG_KSU_SUSFS\n"
+                "    *value = static_branch_likely(&ksu_su_compat_enabled) ? 1 : 0;\n"
+                "#else\n"
+                "    *value = ksu_su_compat_enabled ? 1 : 0;\n"
+                "#endif",
+                1,
+            )
+            sc = sc.replace(
+                "    ksu_su_compat_enabled = enable;",
+                "#ifdef CONFIG_KSU_SUSFS\n"
+                "    if (enable)\n"
+                "        static_key_enable(&ksu_su_compat_enabled.key);\n"
+                "    else\n"
+                "        static_key_disable(&ksu_su_compat_enabled.key);\n"
+                "#else\n"
+                "    ksu_su_compat_enabled = enable;\n"
+                "#endif",
+                1,
+            )
+            sc = sc.replace(
+                "    if (!ksu_su_compat_enabled)",
+                "#ifdef CONFIG_KSU_SUSFS\n"
+                "    if (!static_branch_likely(&ksu_su_compat_enabled))\n"
+                "#else\n"
+                "    if (!ksu_su_compat_enabled)\n"
+                "#endif",
+            )
+            sucompat_c.write_text(sc, encoding="utf-8", errors="surrogateescape")
+            print("SUSFS 2.4.0 对齐: feature/sucompat.c ksu_su_compat_enabled 已升级为 static_key_true")
+    if sucompat_h.is_file():
+        sh = sucompat_h.read_text(encoding="utf-8", errors="surrogateescape")
+        if "static_key_true ksu_su_compat_enabled" not in sh and "extern bool ksu_su_compat_enabled;" in sh:
+            sh = sh.replace(
+                "extern bool ksu_su_compat_enabled;",
+                "#ifdef CONFIG_KSU_SUSFS\n"
+                "#include <linux/jump_label.h>\n"
+                "extern struct static_key_true ksu_su_compat_enabled;\n"
+                "#else\n"
+                "extern bool ksu_su_compat_enabled;\n"
+                "#endif",
+                1,
+            )
+            sucompat_h.write_text(sh, encoding="utf-8", errors="surrogateescape")
+            print("SUSFS 2.4.0 对齐: feature/sucompat.h ksu_su_compat_enabled 声明已升级为 static_key_true")
+
+# 2) ksu_handle_sys_read: 3-arg int -> 1-arg void (SukiSU-Nova runtime/ksud.c & BakaSU runtime/ksud_integration.c)
+if "void ksu_handle_sys_read(unsigned int fd);" in patch_text:
+    has_1arg = any(
+        re.search(r"\bvoid\s+ksu_handle_sys_read\s*\(\s*unsigned\s+int\s+fd\s*\)", p.read_text(encoding="utf-8", errors="surrogateescape"))
+        for p in ksu_kernel.rglob("*.c")
+    )
+    if not has_1arg:
+        for rel, body_code in (
+            (
+                "runtime/ksud.c",
+                "    struct file *file = fget(fd);\n"
+                "    if (file) {\n"
+                "        ksu_install_rc_hook(file);\n"
+                "        fput(file);\n"
+                "    }\n",
+            ),
+            (
+                "runtime/ksud_integration.c",
+                "#ifndef CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK\n"
+                "    ksu_handle_sys_read_fd(fd);\n"
+                "#endif\n",
+            ),
+        ):
+            target = ksu_kernel / rel
+            if not target.is_file():
+                continue
+            txt = target.read_text(encoding="utf-8", errors="surrogateescape")
+            m = re.search(
+                r"^int\s+ksu_handle_sys_read\s*\(\s*unsigned\s+int\s+fd\s*,\s*char\s+__user\s*\*\*buf_ptr\s*,\s*size_t\s*\*count_ptr\s*\)\s*\{.*?\n\}",
+                txt,
+                flags=re.M | re.S,
+            )
+            if m:
+                wrapped = (
+                    "#ifdef CONFIG_KSU_SUSFS\n"
+                    "void ksu_handle_sys_read(unsigned int fd)\n"
+                    "{\n"
+                    + body_code
+                    + "}\n"
+                    "#else\n"
+                    + m.group(0)
+                    + "\n#endif"
+                )
+                txt = txt[: m.start()] + wrapped + txt[m.end() :]
+                target.write_text(txt, encoding="utf-8", errors="surrogateescape")
+                print(f"SUSFS 2.4.0 对齐: {rel} 已补充 1 参数 void ksu_handle_sys_read(unsigned int fd) 签名（兼容 ThinLTO/KCFI）")
+                break
+
+# 3) susfs_add_sus_avd_allowed_by_type 第 3 参数 u16 -> u32 归一化
+if "int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type, u32 c_type, u32 orig_avd_allowed)" in susfs_c:
+    for p in sorted((ksu_kernel / "selinux").glob("*.c")) if (ksu_kernel / "selinux").is_dir() else []:
+        txt = p.read_text(encoding="utf-8", errors="surrogateescape")
+        new_txt, n = re.subn(
+            r"extern\s+int\s+susfs_add_sus_avd_allowed_by_type\s*\(\s*u32\s+s_type\s*,\s*u32\s+t_type\s*,\s*u16\s+\w+\s*,\s*u32\s+orig_avd_allowed\s*\)\s*;",
+            "extern int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type, u32 c_type, u32 orig_avd_allowed);",
+            txt,
+        )
+        if n:
+            p.write_text(new_txt, encoding="utf-8", errors="surrogateescape")
+            print(f"SUSFS 2.4.0 对齐: {p.relative_to(ksu_kernel)} susfs_add_sus_avd_allowed_by_type 第 3 参数已归一化为 u32")
+
+# 4) SUSFS v2.4.0 CMD_SUSFS_SET_SUS_PATH_UID_FILTER (0x55554) 接线
+if "CMD_SUSFS_SET_SUS_PATH_UID_FILTER" in susfs_def:
+    already_wired = any(
+        "CMD_SUSFS_SET_SUS_PATH_UID_FILTER" in p.read_text(encoding="utf-8", errors="surrogateescape")
+        for p in ksu_kernel.rglob("*.c")
+    )
+    if not already_wired:
+        for rel in ("extension/susfs.c", "supercall/dispatch.c", "supercall/supercall.c"):
+            target = ksu_kernel / rel
+            if not target.is_file():
+                continue
+            txt = target.read_text(encoding="utf-8", errors="surrogateescape")
+            m = re.search(
+                r"(?P<ind>[ \t]*)case\s+CMD_SUSFS_ADD_SUS_PATH_LOOP\s*:\s*\n"
+                r"(?P<b1>[ \t]*susfs_add_sus_path_loop\s*\(\s*arg\s*\)\s*;\s*\n)"
+                r"(?P<b2>[ \t]*return\s+0\s*;\s*\n)",
+                txt,
+            )
+            if m:
+                ind = m.group("ind")
+                sub_ind = re.match(r"[ \t]*", m.group("b1")).group(0)
+                extra = (
+                    f"#ifdef CMD_SUSFS_SET_SUS_PATH_UID_FILTER\n"
+                    f"{ind}case CMD_SUSFS_SET_SUS_PATH_UID_FILTER:\n"
+                    f"{sub_ind}susfs_set_sus_path_uid_filter(arg);\n"
+                    f"{sub_ind}return 0;\n"
+                    f"#endif\n"
+                )
+                txt = txt[: m.end()] + extra + txt[m.end() :]
+                target.write_text(txt, encoding="utf-8", errors="surrogateescape")
+                print(f"SUSFS 2.4.0 接线: {rel} 已接入 CMD_SUSFS_SET_SUS_PATH_UID_FILTER")
+                break
+
+# 5) SUSFS v2.4.0 susfs_parse_sus_path_app_strings() 应用列表刷新接线
+if "susfs_parse_sus_path_app_strings" in susfs_h:
+    already_called = any(
+        "susfs_parse_sus_path_app_strings" in p.read_text(encoding="utf-8", errors="surrogateescape")
+        for p in ksu_kernel.rglob("*.c")
+    )
+    if not already_called:
+        obs = ksu_kernel / "manager" / "pkg_observer.c"
+        if obs.is_file():
+            txt = obs.read_text(encoding="utf-8", errors="surrogateescape")
+            if "track_throne(false);" in txt:
+                if "<linux/susfs.h>" not in txt:
+                    txt = (
+                        "#ifdef CONFIG_KSU_SUSFS\n"
+                        "#include <linux/susfs.h>\n"
+                        "#include <linux/susfs_def.h>\n"
+                        "#endif\n"
+                        + txt
+                    )
+                hook_call = (
+                    "    track_throne(false);\n"
+                    "#if defined(CONFIG_KSU_SUSFS_SUS_PATH) && defined(CMD_SUSFS_SET_SUS_PATH_UID_FILTER)\n"
+                    "    susfs_parse_sus_path_app_strings();\n"
+                    "#endif"
+                )
+                txt = txt.replace("    track_throne(false);", hook_call, 1)
+                obs.write_text(txt, encoding="utf-8", errors="surrogateescape")
+                print("SUSFS 2.4.0 接线: manager/pkg_observer.c 已接入 susfs_parse_sus_path_app_strings()")
 PYEOF
 }
 
@@ -147,6 +375,8 @@ case "$KSU_VARIANT" in
     fix_finasu_selinux_hide_decls
     ;;
 esac
+
+sync_ksu_driver_with_susfs_2_4
 
 cd "$KERNEL_ROOT/common"
 CURRENT_SUB="$SUB_LEVEL"
@@ -233,14 +463,21 @@ if [[ "$ANDROID_VERSION" == "android13" && "$KERNEL_VERSION" == "5.15" ]]; then
   # normalize_trace_ctx.py 归一化补丁副本处理。
 fi
 
+ADDED_A14_SCHED_H=0
+ADDED_A14_DMABUF_H=0
+ADDED_A15_DMABUF_H=0
+ADDED_A15_ZSWAP_H=0
+
 if [[ "$ANDROID_VERSION" == "android14" && "$KERNEL_VERSION" == "6.1" ]]; then
   if [[ "$CURRENT_SUB" -le 25 ]] && ! grep -qF '#include <trace/hooks/sched.h>' fs/proc/base.c; then
     echo "临时调整 Android 14 6.1 sched.h 上下文"
     sed -i '/^#include <trace\/events\/oom.h>$/a #include <trace/hooks/sched.h>' fs/proc/base.c
+    ADDED_A14_SCHED_H=1
   fi
   if [[ "$CURRENT_SUB" -le 141 ]] && ! grep -qF '#include <linux/dma-buf.h>' fs/proc/base.c; then
     echo "临时调整 Android 14 6.1 dma-buf.h 上下文"
     sed -i '/^#include <linux\/cpufreq_times.h>$/a #include <linux/dma-buf.h>' fs/proc/base.c
+    ADDED_A14_DMABUF_H=1
   fi
   if [[ "$CURRENT_SUB" -ge 157 ]]; then
     echo "临时调整 Android 14 6.1 namespace.c 上下文"
@@ -252,10 +489,12 @@ if [[ "$ANDROID_VERSION" == "android15" && "$KERNEL_VERSION" == "6.6" ]]; then
   if [[ "$CURRENT_SUB" -le 92 ]] && ! grep -qF '#include <linux/dma-buf.h>' fs/proc/base.c; then
     echo "临时调整 Android 15 6.6 base.c 上下文"
     sed -i '/^#include <linux\/cpufreq_times.h>$/a #include <linux/dma-buf.h>' fs/proc/base.c
+    ADDED_A15_DMABUF_H=1
   fi
   if [[ "$CURRENT_SUB" -le 57 ]] && ! grep -qF '#include <linux/zswap.h>' mm/memory.c; then
     echo "临时调整 Android 15 6.6 memory.c 上下文"
     sed -i '/^#include <linux\/sched\/sysctl.h>$/a #include <linux/zswap.h>' mm/memory.c
+    ADDED_A15_ZSWAP_H=1
   fi
 fi
 
@@ -1042,10 +1281,10 @@ if [[ "$ANDROID_VERSION" == "android13" && "$KERNEL_VERSION" == "5.15" ]]; then
 fi
 
 if [[ "$ANDROID_VERSION" == "android14" && "$KERNEL_VERSION" == "6.1" ]]; then
-  if [[ "$CURRENT_SUB" -le 25 ]]; then
+  if [[ "$ADDED_A14_SCHED_H" -eq 1 ]]; then
     sed -i '/^#include <trace\/hooks\/sched.h>$/d' fs/proc/base.c
   fi
-  if [[ "$CURRENT_SUB" -le 141 ]]; then
+  if [[ "$ADDED_A14_DMABUF_H" -eq 1 ]]; then
     echo "还原 Android 14 6.1 base.c 临时调整"
     sed -i '/^#include <linux\/dma-buf.h>$/d' fs/proc/base.c
   fi
@@ -1056,11 +1295,11 @@ if [[ "$ANDROID_VERSION" == "android14" && "$KERNEL_VERSION" == "6.1" ]]; then
 fi
 
 if [[ "$ANDROID_VERSION" == "android15" && "$KERNEL_VERSION" == "6.6" ]]; then
-  if [[ "$CURRENT_SUB" -le 92 ]]; then
+  if [[ "$ADDED_A15_DMABUF_H" -eq 1 ]]; then
     echo "还原 Android 15 6.6 base.c 临时调整"
     sed -i '/^#include <linux\/dma-buf.h>$/d' fs/proc/base.c
   fi
-  if [[ "$CURRENT_SUB" -le 57 ]]; then
+  if [[ "$ADDED_A15_ZSWAP_H" -eq 1 ]]; then
     echo "还原 Android 15 6.6 memory.c 临时调整"
     sed -i '/^#include <linux\/zswap.h>$/d' mm/memory.c
   fi
