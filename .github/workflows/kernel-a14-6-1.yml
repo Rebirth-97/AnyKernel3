@@ -15,7 +15,7 @@ on:
           - SukiSU-Nova
           - BakaSU
           - FinaSU
-        default: FinaSU
+        default: SukiSU-Nova
       build_channel:
         description: "构建管理器通道"
         required: false

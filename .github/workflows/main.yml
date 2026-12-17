@@ -40,7 +40,7 @@ on:
           - SukiSU-Nova
           - BakaSU
           - FinaSU
-        default: FinaSU
+        default: SukiSU-Nova
 
       build_channel:
         description: "构建管理器通道"
@@ -681,7 +681,15 @@ jobs:
       - name: 获取 KernelSU 提交信息
         run: |
           case "${{ inputs.kernelsu_variant }}" in
-            "SukiSU-Nova") REPO_URL="https://github.com/SukiSU-Nova/SukiSU-Nova.git"; REPO_URL2="https://github.com/SukiSU-Nova/SukiSU-Nova" ;;
+            "SukiSU-Nova")
+              if git -c http.connectTimeout=10 ls-remote "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git" HEAD >/dev/null 2>&1; then
+                REPO_URL="https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git"
+                REPO_URL2="https://git.zako.shirkneko.top:20004/shirkneko/SukiSU"
+              else
+                REPO_URL="https://github.com/SukiSU-Nova/SukiSU-Nova.git"
+                REPO_URL2="https://github.com/SukiSU-Nova/SukiSU-Nova"
+              fi
+              ;;
             "BakaSU") REPO_URL="https://github.com/Baka-SU/BakaSU.git"; REPO_URL2="https://github.com/Baka-SU/BakaSU" ;;
             "FinaSU") REPO_URL="https://github.com/LyraVoid/FinaSU.git"; REPO_URL2="https://github.com/LyraVoid/FinaSU" ;;
           esac

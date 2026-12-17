@@ -147,22 +147,47 @@ jobs:
 
           if [ "${{ inputs.kernelsu_variant }}" == "SukiSU-Nova" ]; then
             echo "This is the SukiSU-Nova variant"
-            SUKISU_HDR=$(mktemp)
-            AUTH_ARGS=()
-            if [ -n "${GITHUB_TOKEN:-}" ]; then
-              AUTH_ARGS=(-H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json")
+            KSU_VERSION=""
+            # 1) 优先从 Codeberg 官方发布源读取最新管理器 APK 版本号
+            CB_JSON=$(curl -fsSL --retry 2 --max-time 20 "https://codeberg.org/api/v1/repos/zako_nya/SukiSU/releases/tags/manager-ci" 2>/dev/null || true)
+            if [ -n "$CB_JSON" ]; then
+              CB_APK=$(printf '%s' "$CB_JSON" | jq -r '[.assets[]? | select(.name | test("arm64-v8a-release\\.apk$"; "i"))][0].name // empty' 2>/dev/null || true)
+              if [[ "$CB_APK" =~ _([0-9]+)(-(arm64-v8a|universal))?-release\.apk$ ]]; then
+                KSU_VERSION="${BASH_REMATCH[1]}"
+              fi
             fi
-            curl -fsSL --retry 3 --retry-delay 3 --max-time 30 \
-              "${AUTH_ARGS[@]}" \
-              -D "$SUKISU_HDR" -o /dev/null \
-              "https://api.github.com/repos/SukiSU-Nova/SukiSU-Nova/commits?sha=main&per_page=1"
-            KSU_GIT_VERSION=$(tr -d '\r' < "$SUKISU_HDR" | sed -n 's/^[Ll]ink:.*[?&]page=\([0-9]*\)>; rel="last".*/\1/p' | tail -n 1)
-            rm -f "$SUKISU_HDR"
-            if ! [[ "${KSU_GIT_VERSION:-}" =~ ^[0-9]+$ ]]; then
-              echo "::error::无法从 SukiSU 上游 API 获取 main 提交数"
-              exit 1
+            # 2) 回退上游 Forgejo X-Total-Count
+            if ! [[ "${KSU_VERSION:-}" =~ ^[0-9]+$ ]]; then
+              SUKISU_HDR=$(mktemp)
+              if curl -fsSL --connect-timeout 8 --max-time 15 \
+                  -D "$SUKISU_HDR" -o /dev/null \
+                  "https://git.zako.shirkneko.top:20004/api/v1/repos/shirkneko/SukiSU/commits?sha=main&limit=1" 2>/dev/null; then
+                KSU_GIT_VERSION=$(tr -d '\r' < "$SUKISU_HDR" | sed -n 's/^[Xx]-[Tt]otal-[Cc]ount:[[:space:]]*\([0-9]*\).*/\1/p' | tail -n 1)
+                if [[ "${KSU_GIT_VERSION:-}" =~ ^[0-9]+$ ]]; then
+                  KSU_VERSION=$((30000 + KSU_GIT_VERSION + 996))
+                fi
+              fi
+              rm -f "$SUKISU_HDR"
             fi
-            KSU_VERSION=$((30000 + KSU_GIT_VERSION + 996))
+            # 3) 兜底 GitHub API
+            if ! [[ "${KSU_VERSION:-}" =~ ^[0-9]+$ ]]; then
+              SUKISU_HDR=$(mktemp)
+              AUTH_ARGS=()
+              if [ -n "${GITHUB_TOKEN:-}" ]; then
+                AUTH_ARGS=(-H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json")
+              fi
+              curl -fsSL --retry 3 --retry-delay 3 --max-time 30 \
+                "${AUTH_ARGS[@]}" \
+                -D "$SUKISU_HDR" -o /dev/null \
+                "https://api.github.com/repos/SukiSU-Nova/SukiSU-Nova/commits?sha=main&per_page=1"
+              KSU_GIT_VERSION=$(tr -d '\r' < "$SUKISU_HDR" | sed -n 's/^[Ll]ink:.*[?&]page=\([0-9]*\)>; rel="last".*/\1/p' | tail -n 1)
+              rm -f "$SUKISU_HDR"
+              if ! [[ "${KSU_GIT_VERSION:-}" =~ ^[0-9]+$ ]]; then
+                echo "::error::无法获取 SukiSU-Nova 版本号"
+                exit 1
+              fi
+              KSU_VERSION=$((30000 + KSU_GIT_VERSION + 996))
+            fi
           elif [ "${{ inputs.kernelsu_variant }}" == "BakaSU" ]; then
             echo "This is the BakaSU variant"
             git clone https://github.com/Baka-SU/BakaSU.git KernelSU
@@ -181,10 +206,18 @@ jobs:
           echo $KSU_VERSION
           echo "KSU_VERSION=$KSU_VERSION" >> $GITHUB_ENV
 
-          # 计算SUSFS版本号
-          INFO="https://gitlab.com/simonpunk/susfs4ksu/-/raw/gki-android14-6.1/ksu_module_susfs/module.prop"
-          SUS_VERSION=$(curl -s $INFO | awk -F '=' '$1 == "version" { print $2 }')
-          echo $SUS_VERSION
+          # 计算 SUSFS 版本号（改走 GitLab REST API v4 + git 稀疏检出兜底，避开 /-/raw/ 限流）
+          INFO_API="https://gitlab.com/api/v4/projects/simonpunk%2Fsusfs4ksu/repository/files/ksu_module_susfs%2Fmodule.prop/raw?ref=gki-android14-6.1"
+          SUS_VERSION=$(curl -fsSL --retry 2 --max-time 20 "$INFO_API" 2>/dev/null | tr -d '\r' | awk -F '=' '$1 == "version" { print $2 }' | head -n 1 || true)
+          if ! [[ "${SUS_VERSION:-}" =~ ^v?[0-9]+\.[0-9]+ ]]; then
+            TMP_SUS=$(mktemp -d)
+            if git clone --depth 1 --filter=blob:none --sparse -b gki-android14-6.1 https://gitlab.com/simonpunk/susfs4ksu.git "$TMP_SUS" 2>/dev/null \
+              && git -C "$TMP_SUS" sparse-checkout set ksu_module_susfs 2>/dev/null; then
+              SUS_VERSION=$(tr -d '\r' < "$TMP_SUS/ksu_module_susfs/module.prop" | awk -F '=' '$1 == "version" { print $2 }' | head -n 1 || true)
+            fi
+            rm -rf "$TMP_SUS"
+          fi
+          echo "SUSFS Version: ${SUS_VERSION:-unknown}"
 
           # 导出这两个值给release
           echo "kversion=$KSU_VERSION" >> $GITHUB_OUTPUT
@@ -265,6 +298,7 @@ jobs:
                 })
               | map(select((._rolling | not) and ((._apks | length) > 0)))
               | map(select(.prerelease | not))
+              | map(select(._ts >= "2026-10-01"))
               | .[0] as $p
               | if $p then
                   [ $p.tag_name, ( $p.prerelease | tostring ), $p._apks[0].name, $p._apks[0].browser_download_url ] | @tsv
@@ -296,7 +330,8 @@ jobs:
             if [ -n "$LATEST_JSON" ]; then
               PICK=$(printf '%s' "$LATEST_JSON" | jq -r --arg pref "$PREF" '
                 [ . ]
-                | map(select((.draft | not) and (.prerelease | not)))
+                | map(. + { _ts: (.published_at // .created_at // "") })
+                | map(select((.draft | not) and (.prerelease | not) and (._ts >= "2026-10-01")))
                 | map(. + {
                     _apks: [ .assets[]?
                              | select(.name | test("\\.apk$"; "i"))

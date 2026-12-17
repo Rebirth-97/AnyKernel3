@@ -500,38 +500,58 @@ jobs:
           case "${{ inputs.ksu_variant }}" in
             "SukiSU-Nova")
               echo "添加 ${{ inputs.ksu_variant }}..."
-              SUKISU_REPO="https://github.com/SukiSU-Nova/SukiSU-Nova.git"
-              SUKISU_API="https://api.github.com/repos/SukiSU-Nova/SukiSU-Nova"
-              clone_sukisu() {
-                local ref="$1"
+              FORGEJO_REPO="https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git"
+              FORGEJO_API="https://git.zako.shirkneko.top:20004/api/v1/repos/shirkneko/SukiSU"
+              GITHUB_FALLBACK_REPO="https://github.com/SukiSU-Nova/SukiSU-Nova.git"
+              CODEBERG_REL_API="https://codeberg.org/api/v1/repos/zako_nya/SukiSU/releases"
+
+              clone_sukisu_from() {
+                local repo="$1" ref="$2" timeout_sec="$3"
                 rm -rf KernelSU
-                if git clone --depth 1 --single-branch --no-tags \
-                    -b "$ref" "$SUKISU_REPO" KernelSU 2>/dev/null; then
+                if GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME="$timeout_sec" \
+                    git -c http.connectTimeout="$timeout_sec" clone --depth 1 --single-branch --no-tags --filter=blob:none --sparse \
+                    -b "$ref" "$repo" KernelSU 2>/dev/null \
+                    && git -C KernelSU sparse-checkout set kernel uapi; then
                   return 0
                 fi
                 rm -rf KernelSU
                 mkdir -p KernelSU
                 git -C KernelSU init -q
-                git -C KernelSU remote add origin "$SUKISU_REPO"
-                if git -C KernelSU fetch --depth 1 --no-tags origin "$ref" 2>/dev/null; then
+                git -C KernelSU remote add origin "$repo"
+                git -C KernelSU sparse-checkout init --cone
+                git -C KernelSU sparse-checkout set kernel uapi
+                if GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME="$timeout_sec" \
+                    git -c http.connectTimeout="$timeout_sec" -C KernelSU fetch --depth 1 --no-tags --filter=blob:none origin "$ref" 2>/dev/null; then
                   git -C KernelSU checkout -q --detach FETCH_HEAD
                   return 0
                 fi
                 rm -rf KernelSU
-                git clone --no-tags "$SUKISU_REPO" KernelSU
-                git -C KernelSU checkout -q --detach "$ref"
+                return 1
               }
-              for attempt in 1 2 3; do
-                if clone_sukisu "$BRANCH"; then
-                  break
-                fi
-                if [ "$attempt" -eq 3 ]; then
-                  echo "::error::拉取 SukiSU-Nova ($BRANCH) 失败"
-                  exit 1
-                fi
-                echo "::warning::拉取 SukiSU-Nova ($BRANCH) 失败（第 $attempt/3 次），10 秒后重试..."
-                sleep 10
-              done
+
+              # 优先尝试自建 Forgejo（12 秒超时快速探测，避免海外 GitHub Runner 长时间卡住）；
+              # 若 TLS 握手失败或超时，自动回退 GitHub 镜像（配合后续 SUSFS 2.4.0 适配脚本完整编译）
+              SUKISU_CLONED=false
+              if clone_sukisu_from "$FORGEJO_REPO" "$BRANCH" 12; then
+                echo "已从上游 Forgejo 检出 SukiSU-Nova ($BRANCH)"
+                SUKISU_CLONED=true
+              else
+                echo "::notice::自建 Forgejo ($FORGEJO_REPO) 在当前 Runner 不可达，自动切换到 GitHub 镜像 ($GITHUB_FALLBACK_REPO)"
+                for attempt in 1 2 3; do
+                  if clone_sukisu_from "$GITHUB_FALLBACK_REPO" "$BRANCH" 45; then
+                    SUKISU_CLONED=true
+                    break
+                  fi
+                  if [ "$attempt" -lt 3 ]; then
+                    echo "::warning::拉取 GitHub SukiSU-Nova ($BRANCH) 失败（第 $attempt/3 次），10 秒后重试..."
+                    sleep 10
+                  fi
+                done
+              fi
+              if [ "$SUKISU_CLONED" != "true" ]; then
+                echo "::error::拉取 SukiSU-Nova ($BRANCH) 失败（Forgejo 与 GitHub 镜像均不可用）"
+                exit 1
+              fi
 
               # 挂载到内核驱动树（等价于上游 kernel/setup.sh，避免其全量 git clone）
               DRIVER_DIR="$KERNEL_ROOT/common/drivers"
@@ -542,46 +562,59 @@ jobs:
                 sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' "$DRIVER_DIR/Kconfig"
               fi
 
-              # 通过上游 API 查询提交计数与最新正式标签，避免浅克隆依赖完整历史，
-              # 同时固定进 version.mk / Kbuild，防止编译期触发 fetch --unshallow 或重复请求上游。
-              SUKISU_COUNT_REF="main"
-              if [ -n "$KSU_COMMIT" ] && [ "$BRANCH" != "main" ] && [ "$BRANCH" != "builtin" ]; then
-                echo "SukiSU-Nova 使用自定义提交（$BRANCH），跳过管理器版本对齐"
-                SUKISU_COUNT_REF="$BRANCH"
-              elif [ -n "$KSU_COMMIT" ]; then
-                SUKISU_COUNT_REF="$KSU_COMMIT"
+              # 获取官方管理器版本号与发布标签以固定进内核构建文件，确保离线 Bazel 构建与管理器 APK 严格一致
+              SUKISU_EXACT_VERSION=""
+              SUKISU_MAIN_COMMIT_COUNT=""
+              SUKISU_RELEASE_TAG=""
+
+              CB_REL=""
+              case "${{ inputs.build_channel }}" in
+                最新*|latest*|HEAD*) ;;
+                *) CB_REL=$(curl -fsSL --retry 2 --max-time 15 "$CODEBERG_REL_API/latest" 2>/dev/null || true) ;;
+              esac
+              if [ -z "$CB_REL" ]; then
+                CB_REL=$(curl -fsSL --retry 2 --max-time 20 "$CODEBERG_REL_API/tags/manager-ci" 2>/dev/null || true)
               fi
-              SUKISU_HDR=$(mktemp)
-              AUTH_ARGS=()
-              if [ -n "${GITHUB_TOKEN:-}" ]; then
-                AUTH_ARGS=(-H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json")
-              fi
-              if curl -fsSL --retry 3 --retry-delay 3 --max-time 30 -G \
-                  "${AUTH_ARGS[@]}" \
-                  --data-urlencode "sha=$SUKISU_COUNT_REF" --data "per_page=1" \
-                  -D "$SUKISU_HDR" -o /dev/null "$SUKISU_API/commits"; then
-                SUKISU_MAIN_COMMIT_COUNT=$(tr -d '\r' < "$SUKISU_HDR" | sed -n 's/^[Ll]ink:.*[?&]page=\([0-9]*\)>; rel="last".*/\1/p' | tail -n 1)
-              else
-                SUKISU_MAIN_COMMIT_COUNT=""
-              fi
-              rm -f "$SUKISU_HDR"
-              if [ -n "$KSU_COMMIT" ] && { [ "$BRANCH" = "main" ] || [ "$BRANCH" = "builtin" ]; }; then
-                if ! [[ "${SUKISU_MAIN_COMMIT_COUNT:-}" =~ ^[0-9]+$ ]]; then
-                  echo "::warning::无法从 SukiSU 上游 API 验证提交 $KSU_COMMIT（已忽略，继续构建）"
-                else
-                  echo "SukiSU-Nova 内核版本由上游按 main 提交数计算（$((30000 + SUKISU_MAIN_COMMIT_COUNT + 996))），与管理器 $KSU_COMMIT 一致"
+              if [ -n "$CB_REL" ]; then
+                CB_APK=$(printf '%s' "$CB_REL" | grep -oE 'SukiSU_Nova_v[^"]*-arm64-v8a-release\.apk' | head -n 1 || true)
+                if [[ "$CB_APK" =~ ^SukiSU_Nova_v([^_]+)_([0-9]+)- ]]; then
+                  SUKISU_RELEASE_TAG="${BASH_REMATCH[1]}"
+                  SUKISU_EXACT_VERSION="${BASH_REMATCH[2]}"
+                  SUKISU_MAIN_COMMIT_COUNT=$((SUKISU_EXACT_VERSION - 30000 - 996))
+                  echo "已对齐 Codeberg 官方管理器: v${SUKISU_RELEASE_TAG} (${SUKISU_EXACT_VERSION})"
                 fi
               fi
-              SUKISU_RELEASE_TAG=$(curl -fsSL --retry 2 --max-time 15 "${AUTH_ARGS[@]}" "$SUKISU_API/releases/latest" 2>/dev/null \
-                | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | cut -d'"' -f4 | sed 's/^v//' || true)
+
+              # 若 Codeberg 未解析到版本号，回退查询 Forgejo API
+              if ! [[ "${SUKISU_EXACT_VERSION:-}" =~ ^[0-9]+$ ]]; then
+                SUKISU_COUNT_REF="main"
+                if [ -n "$KSU_COMMIT" ] && [ "$BRANCH" != "main" ] && [ "$BRANCH" != "builtin" ]; then
+                  SUKISU_COUNT_REF="$BRANCH"
+                elif [ -n "$KSU_COMMIT" ]; then
+                  SUKISU_COUNT_REF="$KSU_COMMIT"
+                fi
+                SUKISU_HDR=$(mktemp)
+                if curl -fsSL --connect-timeout 8 --max-time 15 -G \
+                    --data-urlencode "sha=$SUKISU_COUNT_REF" --data "limit=1" \
+                    -D "$SUKISU_HDR" -o /dev/null "$FORGEJO_API/commits" 2>/dev/null; then
+                  SUKISU_MAIN_COMMIT_COUNT=$(tr -d '\r' < "$SUKISU_HDR" | sed -n 's/^[Xx]-[Tt]otal-[Cc]ount:[[:space:]]*\([0-9]*\).*/\1/p' | tail -n 1)
+                  if [[ "${SUKISU_MAIN_COMMIT_COUNT:-}" =~ ^[0-9]+$ ]]; then
+                    SUKISU_EXACT_VERSION=$((30000 + SUKISU_MAIN_COMMIT_COUNT + 996))
+                  fi
+                fi
+                rm -f "$SUKISU_HDR"
+              fi
+
               if [ -z "$SUKISU_RELEASE_TAG" ]; then
-                SUKISU_RELEASE_TAG=$(curl -fsSL --retry 2 --max-time 15 "${AUTH_ARGS[@]}" "$SUKISU_API/tags?per_page=10" 2>/dev/null \
-                  | grep -oE '"name"[[:space:]]*:[[:space:]]*"v[0-9][^"]*"' | head -1 | cut -d'"' -f4 | sed 's/^v//' || true)
+                SUKISU_RELEASE_TAG="3.0.0"
               fi
               if [[ "${SUKISU_MAIN_COMMIT_COUNT:-}" =~ ^[0-9]+$ ]]; then
                 echo "SUKISU_MAIN_COMMIT_COUNT=$SUKISU_MAIN_COMMIT_COUNT" >> "$GITHUB_ENV"
               fi
-              export SUKISU_MAIN_COMMIT_COUNT SUKISU_RELEASE_TAG
+              if [[ "${SUKISU_EXACT_VERSION:-}" =~ ^[0-9]+$ ]]; then
+                echo "SUKISU_EXACT_VERSION=$SUKISU_EXACT_VERSION" >> "$GITHUB_ENV"
+              fi
+              export SUKISU_EXACT_VERSION SUKISU_MAIN_COMMIT_COUNT SUKISU_RELEASE_TAG
               bash "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" KernelSU sukisu
               ;;
             "BakaSU")
@@ -771,7 +804,9 @@ jobs:
         working-directory: ${{ env.KERNEL_ROOT }}
         run: |
           KSU_VERSION=""
-          if [ -n "${{ inputs.ksu_commit }}" ]; then
+          if [ "${{ inputs.ksu_variant }}" = "SukiSU-Nova" ] && [[ "${SUKISU_EXACT_VERSION:-}" =~ ^[0-9]+$ ]]; then
+            KSU_VERSION="$SUKISU_EXACT_VERSION"
+          elif [ -n "${{ inputs.ksu_commit }}" ]; then
             if [ "${{ inputs.ksu_variant }}" = "SukiSU-Nova" ] && [[ "${SUKISU_MAIN_COMMIT_COUNT:-}" =~ ^[0-9]+$ ]]; then
               KSU_COUNT="$SUKISU_MAIN_COMMIT_COUNT"
             elif [ -d KernelSU/.git ]; then
@@ -1809,6 +1844,7 @@ jobs:
 
       - name: 添加 SUSFS 配置
         if: inputs.enable_susfs
+        working-directory: ${{ env.KERNEL_ROOT }}
         run: |
           cat >> "$DEFCONFIG" << 'EOF'
           CONFIG_KSU_SUSFS=y
@@ -1822,6 +1858,11 @@ jobs:
           CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
           CONFIG_KSU_SUSFS_SUS_MAP=y
           EOF
+          # SUSFS v2.4.0 新增 getpriority/setpriority/ioprio UID 过滤器配置项
+          if [ -f KernelSU/kernel/Kconfig ] && grep -qE '^[[:space:]]*config[[:space:]]+KSU_SUSFS_PRIORITY_UID_FILTER([[:space:]]|$)' KernelSU/kernel/Kconfig; then
+            echo "CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y" >> "$DEFCONFIG"
+            echo "已启用 SUSFS 2.4.0 CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y"
+          fi
 
       - name: 配置内核名称
         working-directory: ${{ env.KERNEL_ROOT }}
