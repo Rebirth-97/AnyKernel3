@@ -578,10 +578,6 @@ jobs:
                 SUKISU_RELEASE_TAG=$(curl -fsSL --retry 2 --max-time 15 "${AUTH_ARGS[@]}" "$SUKISU_API/tags?per_page=10" 2>/dev/null \
                   | grep -oE '"name"[[:space:]]*:[[:space:]]*"v[0-9][^"]*"' | head -1 | cut -d'"' -f4 | sed 's/^v//' || true)
               fi
-              if [ -z "$SUKISU_RELEASE_TAG" ]; then
-                SUKISU_RELEASE_TAG=$(curl -fsSL --retry 2 --max-time 15 "$SUKISU_API/tags?limit=10" 2>/dev/null \
-                  | grep -o '"name":"v[0-9][^"]*"' | head -1 | cut -d'"' -f4 | sed 's/^v//' || true)
-              fi
               if [[ "${SUKISU_MAIN_COMMIT_COUNT:-}" =~ ^[0-9]+$ ]]; then
                 echo "SUKISU_MAIN_COMMIT_COUNT=$SUKISU_MAIN_COMMIT_COUNT" >> "$GITHUB_ENV"
               fi
