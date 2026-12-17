@@ -2,10 +2,15 @@
 set -euo pipefail
 
 CHANNEL="${1:-release}"
-# 上游安装包迁到 Codeberg，manager-ci Release 的字段与 Gitea API 兼容
 API="https://api.github.com/repos/SukiSU-Nova/SukiSU-Nova/releases"
 REPO_API="https://api.github.com/repos/SukiSU-Nova/SukiSU-Nova"
-ACCEPT="Accept: application/json"
+ACCEPT="Accept: application/vnd.github+json"
+
+TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+AUTH_ARGS=()
+if [ -n "$TOKEN" ]; then
+  AUTH_ARGS=(-H "Authorization: Bearer $TOKEN")
+fi
 
 case "$CHANNEL" in
   最新*|latest*|HEAD*) ROLLING=true ;;
@@ -14,7 +19,7 @@ esac
 
 RELEASE=""
 if [ "$ROLLING" = false ]; then
-  RELEASE=$(curl -fsSL --retry 3 --max-time 30 -H "$ACCEPT" "$API/latest") || {
+  RELEASE=$(curl -fsSL --retry 3 --max-time 30 -H "$ACCEPT" "${AUTH_ARGS[@]}" "$API/latest") || {
     STATUS=$?
     [ "$STATUS" -eq 22 ] || exit "$STATUS"
     RELEASE=""
@@ -26,7 +31,7 @@ if [ "$ROLLING" = false ]; then
 fi
 
 if [ "$ROLLING" = true ]; then
-  RELEASE=$(curl -fsSL --retry 3 --max-time 30 "$API/tags/manager-ci")
+  RELEASE=$(curl -fsSL --retry 3 --max-time 30 -H "$ACCEPT" "${AUTH_ARGS[@]}" "$API/tags/manager-ci")
 fi
 
 TAG=$(printf '%s' "$RELEASE" | jq -r '.tag_name')
@@ -59,7 +64,7 @@ HDR_FILE=$(mktemp)
 BODY_FILE=$(mktemp)
 trap 'rm -f "$HDR_FILE" "$BODY_FILE"' EXIT
 curl -fsSL --retry 3 --retry-delay 3 --max-time 30 -G \
-  ${GITHUB_TOKEN:+-H "Authorization: Bearer $GITHUB_TOKEN"} \
+  -H "$ACCEPT" "${AUTH_ARGS[@]}" \
   --data-urlencode "sha=$REF" --data "per_page=1" \
   -D "$HDR_FILE" -o "$BODY_FILE" "$REPO_API/commits"
 
@@ -75,9 +80,9 @@ fi
 ACTUAL_VERSION=$((30000 + COUNT + 996))
 if [ "$VERSION" -ne "$ACTUAL_VERSION" ]; then
   if [ "$ROLLING" = false ]; then
-    echo "::error::SukiSU-Nova $TAG 的 APK 版本与标签提交不一致"
+    echo "::warning::SukiSU-Nova $TAG 的 APK 版本与标签提交不一致（已忽略，继续构建）"
   else
-    echo "::error::SukiSU-Nova manager-ci 版本 $VERSION 与 main HEAD 版本 $ACTUAL_VERSION 不一致，请等待上游 CI 完成"
+    echo "::warning::SukiSU-Nova manager-ci 版本 $VERSION 与 main HEAD 版本 $ACTUAL_VERSION 不一致（已忽略，继续构建）"
   fi
   # exit 1
 fi
