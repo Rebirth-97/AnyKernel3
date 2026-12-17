@@ -48,21 +48,34 @@ read_uapi() {
   grep -ohE 'KERNEL_SU_UAPI_VERSION[^0-9]*[0-9]+' "$1" | grep -oE '[0-9]+' | tail -n 1
 }
 
-# 取官方 main 的 supercall.h（web 布局，UAPI 定义以 static const 发布）
-MAIN_URL="https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/uapi/supercall.h"
+# 取官方 main 的 supercall.h（优先自建 Forgejo，海外节点连接失败时回退 GitHub 镜像；
+# 若均不可达但本地已不低于 UAPI 6，则跳过同步不中断构建）
+FORGEJO_MAIN_URL="https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/branch/main/uapi/supercall.h"
+GITHUB_MAIN_URL="https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/uapi/supercall.h"
 MAIN_FILE=$(mktemp)
-MAIN_JSON=""
-for ATTEMPT in 1 2 3; do
-  if curl -sL --fail --max-time 60 -o "$MAIN_FILE" "$MAIN_URL" && [ -s "$MAIN_FILE" ]; then
-    break
+CUR_UAPI=$(read_uapi "$UAPI_FILE")
+
+if ! curl -sL --fail --connect-timeout 8 --max-time 15 -o "$MAIN_FILE" "$FORGEJO_MAIN_URL" 2>/dev/null || [ ! -s "$MAIN_FILE" ]; then
+  echo "自建 Forgejo supercall.h 不可达，回退拉取 GitHub 镜像..."
+  for ATTEMPT in 1 2 3; do
+    if curl -sL --fail --max-time 30 -o "$MAIN_FILE" "$GITHUB_MAIN_URL" && [ -s "$MAIN_FILE" ]; then
+      break
+    fi
+    echo "拉取 GitHub main supercall.h 失败，重试 ($ATTEMPT/3)..."
+    sleep 3
+  done
+fi
+
+if [ ! -s "$MAIN_FILE" ]; then
+  rm -f "$MAIN_FILE"
+  if [ "${CUR_UAPI:-0}" -ge 6 ]; then
+    echo "::warning::无法拉取远端 main supercall.h，但本地检出已为 UAPI $CUR_UAPI (>= 6)，跳过同步继续构建"
+    exit 0
   fi
-  echo "拉取官方 main supercall.h 失败，重试 ($ATTEMPT/3)..."
-  sleep 5
-done
-[ -s "$MAIN_FILE" ] || fail "无法拉取官方 main uapi/supercall.h，UAPI 同步中止"
+  fail "无法拉取官方 main uapi/supercall.h，UAPI 同步中止"
+fi
 
 MAIN_UAPI=$(read_uapi "$MAIN_FILE")
-CUR_UAPI=$(read_uapi "$UAPI_FILE")
 echo "官方 main UAPI 版本: ${MAIN_UAPI:-未知}, builtin 检出当前 UAPI 版本: ${CUR_UAPI:-未知}"
 [ -n "$MAIN_UAPI" ] || fail "官方 main supercall.h 中未解析到 KERNEL_SU_UAPI_VERSION"
 
@@ -314,21 +327,34 @@ PYEOF2
       echo "dispatch.c 已包含 do_lookup_symbols，跳过接线"
     fi
 
-    # builtin 以 ksu.c unity build 编译（所有 .c 经 #include 聚合进 ksu.o），
-    # resolver 源码必须 #include 进 ksu.c，否则链接报 undefined symbol。
-    KSU_C="$KSU_DIR/kernel/ksu.c"
-    if [ -f "$KSU_C" ] && ! grep -q '#include "infra/symbol_resolver.c"' "$KSU_C"; then
+    # builtin 以 ksu.c / ksu_main.c / core/unity.h unity build 编译，
+    # resolver 源码必须 #include 进聚合单元，否则链接报 undefined symbol。
+    KSU_C=""
+    for cand in "$KSU_DIR/kernel/core/unity.h" "$KSU_DIR/kernel/ksu_main.c" "$KSU_DIR/kernel/ksu.c"; do
+      if [ -f "$cand" ]; then
+        KSU_C="$cand"
+        break
+      fi
+    done
+    if [ -n "$KSU_C" ] && ! grep -q '#include "infra/symbol_resolver.c"' "$KSU_C"; then
       sed -i 's|^#include "infra/event_queue.c"|#include "infra/event_queue.c"\n#include "infra/symbol_resolver.c"|' "$KSU_C" \
-        || fail "ksu.c include symbol_resolver.c 失败"
-      grep -q '#include "infra/symbol_resolver.c"' "$KSU_C" || fail "ksu.c symbol_resolver.c include 校验失败"
-      echo "ksu.c: #include infra/symbol_resolver.c 已接入（unity build）"
-    elif [ -f "$KSU_C" ]; then
-      echo "ksu.c 已包含 symbol_resolver.c include，跳过"
+        || fail "$KSU_C include symbol_resolver.c 失败"
+      grep -q '#include "infra/symbol_resolver.c"' "$KSU_C" || fail "$KSU_C symbol_resolver.c include 校验失败"
+      echo "$KSU_C: #include infra/symbol_resolver.c 已接入（unity build）"
+    elif [ -n "$KSU_C" ]; then
+      echo "$KSU_C 已包含 symbol_resolver.c include，跳过"
     fi
 
     # 初始化接线：resolver 的函数指针表需在 kernelsu_init 中初始化
-    if ! grep -q 'ksu_init_symbol_resolver' "$KSU_C" 2>/dev/null; then
-      python3 - "$KSU_C" <<'PYEOF3'
+    INIT_C=""
+    for cand in "$KSU_DIR/kernel/core/init.c" "$KSU_DIR/kernel/ksu_main.c" "$KSU_DIR/kernel/ksu.c"; do
+      if [ -f "$cand" ] && grep -q 'kernelsu_init' "$cand" 2>/dev/null; then
+        INIT_C="$cand"
+        break
+      fi
+    done
+    if [ -n "$INIT_C" ] && ! grep -q 'ksu_init_symbol_resolver' "$INIT_C" 2>/dev/null; then
+      python3 - "$INIT_C" <<'PYEOF3'
 import sys, re
 path = sys.argv[1]
 s = open(path, encoding="utf-8", errors="surrogateescape").read()
