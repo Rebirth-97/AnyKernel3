@@ -139,6 +139,7 @@ jobs:
           fi
 
       - name: 获取 KSU & SUSFS 版本
+        continue-on-error: true
         id: get_version
         if: inputs.ksu_mode != '禁用KSU'
         run: |
