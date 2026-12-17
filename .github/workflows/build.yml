@@ -495,6 +495,7 @@ jobs:
           KSU_COMMIT: ${{ inputs.ksu_commit }}
           KSU_CERT_SIZE: ${{ inputs.ksu_cert_size }}
           KSU_CERT_HASH: ${{ inputs.ksu_cert_hash }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           case "${{ inputs.ksu_variant }}" in
             "SukiSU-Nova")
@@ -551,24 +552,32 @@ jobs:
                 SUKISU_COUNT_REF="$KSU_COMMIT"
               fi
               SUKISU_HDR=$(mktemp)
-               if curl -fsSL --retry 3 --retry-delay 3 --max-time 30 -G \
-                   ${GITHUB_TOKEN:+-H "Authorization: Bearer $GITHUB_TOKEN"} \
-                   --data-urlencode "sha=$SUKISU_COUNT_REF" --data "per_page=1" \
-                   -D "$SUKISU_HDR" -o /dev/null "$SUKISU_API/commits"; then
-                 SUKISU_MAIN_COMMIT_COUNT=$(tr -d '\r' < "$SUKISU_HDR" | sed -n 's/^[Ll]ink:.*[?&]page=\([0-9]*\)>; rel="last".*/\1/p' | tail -n 1)
-               else
-                 SUKISU_MAIN_COMMIT_COUNT=""
-               fi
-               rm -f "$SUKISU_HDR"
-               if [ -n "$KSU_COMMIT" ] && { [ "$BRANCH" = "main" ] || [ "$BRANCH" = "builtin" ]; }; then
-                 if ! [[ "${SUKISU_MAIN_COMMIT_COUNT:-}" =~ ^[0-9]+$ ]]; then
-                   echo "::warning::无法从 SukiSU 上游 API 验证提交 $KSU_COMMIT（已忽略，继续构建）"
-                 else
-                   echo "SukiSU-Nova 内核版本由上游按 main 提交数计算（$((30000 + SUKISU_MAIN_COMMIT_COUNT + 996))），与管理器 $KSU_COMMIT 一致"
-                 fi
-               fi
-              SUKISU_RELEASE_TAG=$(curl -fsSL --retry 2 --max-time 15 "$SUKISU_API/releases/latest" 2>/dev/null \
-                | grep -o '"tag_name":"[^"]*"' | head -1 | cut -d'"' -f4 | sed 's/^v//' || true)
+              AUTH_ARGS=()
+              if [ -n "${GITHUB_TOKEN:-}" ]; then
+                AUTH_ARGS=(-H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json")
+              fi
+              if curl -fsSL --retry 3 --retry-delay 3 --max-time 30 -G \
+                  "${AUTH_ARGS[@]}" \
+                  --data-urlencode "sha=$SUKISU_COUNT_REF" --data "per_page=1" \
+                  -D "$SUKISU_HDR" -o /dev/null "$SUKISU_API/commits"; then
+                SUKISU_MAIN_COMMIT_COUNT=$(tr -d '\r' < "$SUKISU_HDR" | sed -n 's/^[Ll]ink:.*[?&]page=\([0-9]*\)>; rel="last".*/\1/p' | tail -n 1)
+              else
+                SUKISU_MAIN_COMMIT_COUNT=""
+              fi
+              rm -f "$SUKISU_HDR"
+              if [ -n "$KSU_COMMIT" ] && { [ "$BRANCH" = "main" ] || [ "$BRANCH" = "builtin" ]; }; then
+                if ! [[ "${SUKISU_MAIN_COMMIT_COUNT:-}" =~ ^[0-9]+$ ]]; then
+                  echo "::warning::无法从 SukiSU 上游 API 验证提交 $KSU_COMMIT（已忽略，继续构建）"
+                else
+                  echo "SukiSU-Nova 内核版本由上游按 main 提交数计算（$((30000 + SUKISU_MAIN_COMMIT_COUNT + 996))），与管理器 $KSU_COMMIT 一致"
+                fi
+              fi
+              SUKISU_RELEASE_TAG=$(curl -fsSL --retry 2 --max-time 15 "${AUTH_ARGS[@]}" "$SUKISU_API/releases/latest" 2>/dev/null \
+                | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | cut -d'"' -f4 | sed 's/^v//' || true)
+              if [ -z "$SUKISU_RELEASE_TAG" ]; then
+                SUKISU_RELEASE_TAG=$(curl -fsSL --retry 2 --max-time 15 "${AUTH_ARGS[@]}" "$SUKISU_API/tags?per_page=10" 2>/dev/null \
+                  | grep -oE '"name"[[:space:]]*:[[:space:]]*"v[0-9][^"]*"' | head -1 | cut -d'"' -f4 | sed 's/^v//' || true)
+              fi
               if [ -z "$SUKISU_RELEASE_TAG" ]; then
                 SUKISU_RELEASE_TAG=$(curl -fsSL --retry 2 --max-time 15 "$SUKISU_API/tags?limit=10" 2>/dev/null \
                   | grep -o '"name":"v[0-9][^"]*"' | head -1 | cut -d'"' -f4 | sed 's/^v//' || true)
